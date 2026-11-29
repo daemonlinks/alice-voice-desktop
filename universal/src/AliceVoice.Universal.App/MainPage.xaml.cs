@@ -28,6 +28,8 @@ public partial class MainPage : ContentPage
     private int _transcriptDrawn;
     private readonly List<Button> _backendChips = new();
     private bool _backendChipsBuilt;
+    // True once Enter has been hooked on the text box's platform view (Windows); harmless elsewhere.
+    private bool _enterArmed;
     /// <summary>The shared middle of the conversation screen: the agent's, and his.</summary>
     private readonly SharedSurface _surface;
     private string? _surfaceShown;
@@ -68,7 +70,7 @@ public partial class MainPage : ContentPage
         _session.MeterChanged += () => MainThread.BeginInvokeOnMainThread(ApplyMeter);
         _surface.Changed += () => MainThread.BeginInvokeOnMainThread(PaintSurface);
         HookEnterToSend();
-        ChatInput.HandlerChanged += (_, _) => HookEnterToSend();
+        ChatInput.HandlerChanged += (_, _) => { _enterArmed = false; HookEnterToSend(); };
         try { await _session.InitializeAsync(); }
         catch (Exception ex)
         {
@@ -105,6 +107,7 @@ public partial class MainPage : ContentPage
     private void PaintSession()
     {
         _rendering = true;
+        HookEnterToSend();   // arms as soon as the text box's platform view exists, however late that is
         try
         {
             VersionLine.Text = $"App U v{_session.Version}";
@@ -1023,16 +1026,21 @@ public partial class MainPage : ContentPage
 
     /// <summary>
     /// Enter sends the typed turn. MAUI's Entry.Completed does not fire for Enter on the Windows head -
-    /// the platform TextBox takes the key before MAUI sees it - so the TextBox itself is hooked
-    /// (Master, 2026-11-29: "Enter in the text box must send"). Completed still covers Android, and a
-    /// second send cannot happen because OnSend finds the box empty the second time.
+    /// the platform TextBox takes the key first - so the TextBox itself is hooked, through BOTH the
+    /// tunnelling PreviewKeyDown and KeyDown, because a key another handler has already claimed still
+    /// reaches the preview. Arming happens whenever the platform view finally exists (the row is hidden
+    /// at startup, so the handler may not be there when the page appears), and a double send cannot
+    /// happen because OnSend finds the box empty the second time.
     /// </summary>
     private void HookEnterToSend()
     {
+        if (_enterArmed) return;
 #if WINDOWS
         if (ChatInput?.Handler?.PlatformView is not Microsoft.UI.Xaml.Controls.TextBox box) return;
-        box.KeyDown -= OnChatInputEnter;
+        _enterArmed = true;
+        box.PreviewKeyDown += OnChatInputEnter;
         box.KeyDown += OnChatInputEnter;
+        OperationTrail.Leave("ui.enter.armed");
 #endif
     }
 
