@@ -295,6 +295,9 @@ public class SharedConversationTests
         var session = new VoiceSession(host, manager, new VoiceAssignmentKindTestsQuiet(), new SapiManager(), new NoMic(), new NoUpdater(), new NoSoul(),
             new StaticWakeSource(new UnavailableWakeController("none")), new VoiceAssignmentStore(host.AssignmentPath), store);
         await session.InitializeAsync();
+        // The app opens with nothing connected now (Master, 2026-11-29), so a test that wants a turn
+        // has to ask for the connection the way he does.
+        await session.ConnectAsync();
 
         using (ConversationOrigin.Use(ConversationOrigin.Phone))
             await recording.AskAsync("from the phone", null);

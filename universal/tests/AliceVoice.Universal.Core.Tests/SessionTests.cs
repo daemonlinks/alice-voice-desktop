@@ -1,4 +1,4 @@
-using AliceVoice.Core.Chat;
+﻿using AliceVoice.Core.Chat;
 using AliceVoice.Core.Config;
 using AliceVoice.Core.Stt;
 using AliceVoice.Core.Updates;
@@ -347,7 +347,7 @@ public class VoiceSessionTests
         fx.Session.Disconnect();
         await send;
         Assert.False(fx.Session.Connected);
-        Assert.Equal("Ready", fx.Session.StatusText);
+        Assert.Equal("Not connected", fx.Session.StatusText);
         Assert.Equal("Offline", fx.Session.Activity);
         Assert.Equal(StageLamp.Red, fx.Session.ApiLamp);
         Assert.Contains(fx.Session.Transcript, t => t.Kind == TranscriptKind.User && t.Text.Contains("do not lose this"));
@@ -448,6 +448,77 @@ public class VoiceSessionTests
         Assert.Contains("over the wire", fx.Manager.LastPrompt!);
     }
 
+    [Fact]
+    public async Task The_app_opens_with_nothing_connected_and_no_name_lit()
+    {
+        // Master, 2026-11-29: "make the default no backend connected (not even local). then no names
+        // should be highlighted." Nothing is dialled, so nothing can be green and no model is loaded.
+        var fx = await Fixture.Start(connect: false);
+
+        Assert.False(fx.Session.Connected);
+        Assert.Equal(StageLamp.Red, fx.Session.ApiLamp);
+        Assert.Equal("api·off", fx.Session.WsDisplay);
+        Assert.Equal("Not connected", fx.Session.StatusText);
+        Assert.Equal("Offline", fx.Session.Activity);
+        Assert.Equal("offline", fx.Session.ConnectionLabel);
+        Assert.Equal(StatusTone.Red, StatusTones.Presence(fx.Session.Connected, fx.Session.Activity));
+        Assert.Contains(fx.Session.Logs, l => l.Contains("Not connected"));
+        Assert.DoesNotContain(fx.Session.Logs, l => l.Contains("Connected to"));
+    }
+
+    [Fact]
+    public async Task Connecting_lights_the_name_and_disconnecting_lets_it_go()
+    {
+        var fx = await Fixture.Start(connect: false);
+
+        await fx.Session.ConnectAsync();
+
+        Assert.True(fx.Session.Connected);
+        Assert.Equal(StageLamp.Green, fx.Session.ApiLamp);
+        Assert.Equal("api·on", fx.Session.WsDisplay);
+        Assert.Equal("connected", fx.Session.ConnectionLabel);
+        Assert.Contains(fx.Session.Logs, l => l.Contains("Connected to " + fx.Session.TargetName));
+
+        fx.Session.Disconnect();
+
+        Assert.False(fx.Session.Connected);
+        Assert.Equal(StageLamp.Red, fx.Session.ApiLamp);
+        Assert.Equal("api\u00b7off", fx.Session.WsDisplay);
+        Assert.Equal("Not connected", fx.Session.StatusText);
+        Assert.Contains(fx.Session.Transcript, t => t.Kind == TranscriptKind.System && t.Text.Contains("Disconnected from " + fx.Session.TargetName));
+        Assert.Contains(fx.Session.Logs, l => l.Contains("Disconnected from " + fx.Session.TargetName));
+    }
+
+    [Fact]
+    public async Task Clicking_the_chosen_name_while_offline_connects_again()
+    {
+        // The name keeps its selection when the app disconnects, so re-clicking that same name is how
+        // it comes back - a no-op there would look like a dead button.
+        var fx = await Fixture.Start(connect: false);
+
+        await fx.Session.SelectTargetAsync(VoiceSession.AliceLocalId);
+        Assert.True(fx.Session.Connected);
+
+        fx.Session.Disconnect();
+        Assert.False(fx.Session.Connected);
+
+        await fx.Session.SelectTargetAsync(VoiceSession.AliceLocalId);
+        Assert.True(fx.Session.Connected);
+    }
+
+    [Fact]
+    public async Task Sending_while_nothing_is_connected_says_why_instead_of_going_quiet()
+    {
+        var fx = await Fixture.Start(connect: false);
+
+        await fx.Session.SendTextAsync("are you there");
+
+        Assert.Null(fx.Manager.LastPrompt);
+        Assert.NotNull(fx.Session.Error);
+        Assert.Contains("Not connected", fx.Session.Error!);
+        Assert.Contains(fx.Session.Logs, l => l.Contains("nothing was sent"));
+    }
+
     private sealed class Fixture
     {
         public required VoiceSession Session { get; init; }
@@ -459,7 +530,7 @@ public class VoiceSessionTests
         public required MutableClock Clock { get; init; }
         public SharedTranscript? Conversation { get; init; }
 
-        public static async Task<Fixture> Start(bool wake = true, PlatformHostKind kind = PlatformHostKind.Windows, bool shared = false, BridgeClientSettings? bridge = null, AliceVoice.Universal.Media.ImageDisplay? images = null)
+        public static async Task<Fixture> Start(bool wake = true, PlatformHostKind kind = PlatformHostKind.Windows, bool shared = false, BridgeClientSettings? bridge = null, AliceVoice.Universal.Media.ImageDisplay? images = null, bool connect = true)
         {
             var clock = new MutableClock { Utc = new DateTime(2026, 11, 4, 12, 0, 0, DateTimeKind.Utc) };
             var manager = new FakeManager();
@@ -479,6 +550,9 @@ public class VoiceSessionTests
             session.SetMood("playful");
             session.SetProfile("quick");
             await session.InitializeAsync();
+            // The app now opens with NOTHING connected (Master, 2026-11-29). A fixture that means to
+            // exercise turns says so; the tests that pin the opening state pass connect: false.
+            if (connect && bridge is null) await session.ConnectAsync();
             return new Fixture { Session = session, Manager = manager, Chat = chat, Speech = speech, Updater = updater, Wake = wakeCtrl, Clock = clock, Conversation = conversation };
         }
     }

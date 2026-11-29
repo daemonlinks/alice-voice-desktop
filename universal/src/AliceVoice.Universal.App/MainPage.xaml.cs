@@ -255,13 +255,18 @@ public partial class MainPage : ContentPage
                     ? "Alice LOCAL — the local Ollama brain, wherever it runs"
                     : $"Fleet member {target.Id} — a Hermes agent backend");
                 var id = target.Id;
-                chip.Clicked += async (_, _) => await GuardUi(nameof(FillBackendChips), () => _session.SelectTargetAsync(id));
+                chip.Clicked += async (_, _) => await GuardUi(nameof(FillBackendChips), () => OnBackendChipAsync(id));
                 _backendChips.Add(chip);
                 BackendChipRow.Children.Add(chip);
             }
         }
         for (var i = 0; i < _backendChips.Count && i < _session.Targets.Count; i++)
-            Paint(_backendChips[i], _session.Targets[i].Id == _session.SelectedTargetId);
+        {
+            var chipTarget = _session.Targets[i];
+            var live = _session.Connected
+                       && string.Equals(chipTarget.Id, _session.SelectedTargetId, StringComparison.Ordinal);
+            Paint(_backendChips[i], live);
+        }
     }
 
     // The dock carries the same three facts the web page's dock carries: what is happening
@@ -277,7 +282,9 @@ public partial class MainPage : ContentPage
                 ? (string.IsNullOrEmpty(_session.ActivityDetail) ? _session.Activity : _session.Activity + " · " + _session.ActivityDetail)
                 : _session.Connected ? "idle · connected to " + _session.TargetName : "idle · not connected";
         DockNow.TextColor = failed ? Tone(StatusTone.Red) : busy ? Tone(StatusTone.Amber) : Color.FromArgb("#73737E");
-        DockRoute.Text = $"route · {_session.TargetName} · {_session.BackendLabel} · {_session.ProviderLabel} / {_session.VoiceLabel}";
+        DockRoute.Text = _session.Connected
+            ? $"route · {_session.TargetName} · {_session.BackendLabel} · {_session.ProviderLabel} / {_session.VoiceLabel}"
+            : "route · nothing connected";
         DockTimings.Text = "timings · " + _session.Latency.LastTurnLine;
     }
 
@@ -913,10 +920,28 @@ public partial class MainPage : ContentPage
 #endif
     }
 
-    private static void Paint(Button button, bool active)
+    // Green means LIVE: this name is the backend the app is actually talking to. The old red meant
+    // "selected", so a name that was not connected at all could be lit and read as connected
+    // (Master, 2026-11-29: "make the name icon green when connected ... no names should be highlighted"
+    // when nothing is). Nothing is coloured while nothing is connected.
+    private static void Paint(Button button, bool live)
     {
-        button.TextColor = Color.FromArgb(active ? "#FF3B3B" : "#73737E");
-        button.BorderColor = Color.FromArgb(active ? "#FF3B3B" : "#1F1F2A");
+        button.TextColor = Color.FromArgb(live ? "#2E9E5B" : "#73737E");
+        button.BorderColor = Color.FromArgb(live ? "#2E9E5B" : "#1F1F2A");
+    }
+
+    /// <summary>
+    /// A name connects when it is clicked; the live name disconnects when it is clicked again. Letting
+    /// go never depends on finding the right button.
+    /// </summary>
+    private async Task OnBackendChipAsync(string id)
+    {
+        if (_session.Connected && string.Equals(id, _session.SelectedTargetId, StringComparison.Ordinal))
+        {
+            _session.Disconnect();
+            return;
+        }
+        await _session.SelectTargetAsync(id);
     }
 
     private async void OnConnect(object? sender, EventArgs e)

@@ -619,9 +619,28 @@ public sealed class VoiceSession : IAsyncDisposable
         await CheckForUpdatesAsync();
         await WarmUpSttAsync();
         Append(TranscriptKind.System, "", SessionCopy.Startup, showRemember: false);
-        RefreshStatus();
-        await ConnectAsync(force: false, ct);
+        // Nothing is dialled until he says so (Master, 2026-11-29: "make the default no backend
+        // connected (not even local)"). Opening straight onto the local brain loaded an 8B model onto
+        // the card and lit a name he had not chosen, so the app looked busy before he had asked for it.
+        StartDisconnected();
         OperationTrail.Leave("session.ready");
+        Touch();
+    }
+
+    /// <summary>
+    /// How the app opens: no backend, no lamp lit, no name green. Nothing is dialled and no model is
+    /// loaded until Connect, or a name, is clicked.
+    /// </summary>
+    private void StartDisconnected()
+    {
+        SelectedTargetId = AliceLocalId;
+        SetConnected(false);
+        Error = null;
+        StatusText = "Not connected";
+        SetActivity("Offline");
+        Append(TranscriptKind.System, "", "Nothing is connected. Pick a name, or press Connect.", showRemember: false);
+        AddLog("Not connected - pick a name to connect");
+        RefreshStatus();
         Touch();
     }
 
@@ -630,7 +649,9 @@ public sealed class VoiceSession : IAsyncDisposable
 
     public async Task SelectTargetAsync(string id, CancellationToken ct = default)
     {
-        if (_initializing || id == SelectedTargetId) return;
+        // Re-clicking the name that is already chosen but NOT connected is how a name reconnects
+        // after a disconnect, so "already selected" is not on its own a reason to do nothing.
+        if (_initializing || (id == SelectedTargetId && Connected)) return;
         if (Targets.All(t => t.Id != id)) return;
         CancelTurn();
         SelectedTargetId = id;
@@ -657,12 +678,17 @@ public sealed class VoiceSession : IAsyncDisposable
                 Error = null;
                 StatusText = "Alice LOCAL";
                 SetActivity("Ready", "Alice LOCAL · local (Ollama)");
+                AddLog($"Connected to {TargetName}");
             }
             else if (SelectedMember is { } member)
             {
                 var ok = await _chat.IsReachableAsync(member, ct);
                 SetConnected(ok);
-                if (ok) Error = null;
+                if (ok)
+                {
+                    Error = null;
+                    AddLog($"Connected to {member.DisplayName}");
+                }
                 StatusText = ok
                     ? $"{member.DisplayName} reachable"
                     : $"{member.DisplayName} not reachable ({(_chat.HasApiKey ? "not served / key rejected" : "no API_SERVER_KEY")})";
@@ -682,12 +708,21 @@ public sealed class VoiceSession : IAsyncDisposable
         Touch();
     }
 
+    /// <summary>
+    /// Let go of the backend cleanly: the turn stops, the voice stops mid-word, the lamps go dark,
+    /// the name stops being green, and nothing is left half-finished in the session. Master asked for
+    /// exactly this on 2026-11-29 ("clean disconnect and connect, nothing left hanging").
+    /// </summary>
     public void Disconnect()
     {
+        var was = TargetName;
         CancelTurn();
         SetConnected(false);
-        StatusText = "Ready";
+        Error = null;
+        StatusText = "Not connected";
         SetActivity("Offline");
+        Append(TranscriptKind.System, "", $"Disconnected from {was}", showRemember: false);
+        AddLog($"Disconnected from {was}");
         RefreshStatus();
         Touch();
     }
@@ -786,7 +821,16 @@ public sealed class VoiceSession : IAsyncDisposable
     public async Task SendTextAsync(string? text, CancellationToken ct = default)
     {
         text = text?.Trim();
-        if (string.IsNullOrEmpty(text) || !Connected) return;
+        if (string.IsNullOrEmpty(text)) return;
+        if (!Connected)
+        {
+            // A silent no-op looked like a broken app. Say why, once, and leave his words on screen.
+            AddLog("Not connected - nothing was sent");
+            SetActivity("Offline", "not connected - pick a name");
+            ShowError("Not connected: pick a name, or press Connect.");
+            Touch();
+            return;
+        }
         var turn = BeginTurn();
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(turn.Token, ct);
         await RunTurnAsync(text, sttMs: 0, turn, linked.Token);
