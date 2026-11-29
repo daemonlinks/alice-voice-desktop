@@ -818,6 +818,18 @@ public sealed class VoiceSession : IAsyncDisposable
     public Task ToggleTalkAsync() => ApplyPttAsync(_ptt.Toggle());
     public Task CancelTalkAsync() => ApplyPttAsync(_ptt.Cancel());
 
+    /// <summary>
+    /// Say plainly that nothing was sent because no backend is connected. Master asked to be told rather
+    /// than left guessing (2026-11-29: "nothing left hanging"), and a silent send reads as a broken app.
+    /// </summary>
+    public void NoteNotConnected()
+    {
+        AddLog("Not connected - nothing was sent");
+        SetActivity("Offline", "not connected - pick a name");
+        ShowError("Not connected: pick a name, or press Connect.");
+        Touch();
+    }
+
     public async Task SendTextAsync(string? text, CancellationToken ct = default)
     {
         text = text?.Trim();
@@ -825,10 +837,7 @@ public sealed class VoiceSession : IAsyncDisposable
         if (!Connected)
         {
             // A silent no-op looked like a broken app. Say why, once, and leave his words on screen.
-            AddLog("Not connected - nothing was sent");
-            SetActivity("Offline", "not connected - pick a name");
-            ShowError("Not connected: pick a name, or press Connect.");
-            Touch();
+            NoteNotConnected();
             return;
         }
         var turn = BeginTurn();

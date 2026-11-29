@@ -248,6 +248,49 @@ public class ToolCallTests
         Assert.DoesNotContain(shown, text => text.Contains("make_coffee"));
     }
 
+    [Fact]
+    public async Task A_wordless_reply_is_asked_again_and_then_said_out_loud()
+    {
+        // Master, 2026-11-29: in a group turn Alice LOCAL answered with an empty bubble, and an empty
+        // bubble is the one failure he cannot read. The first completion comes back with nothing here;
+        // the app must ask her again in plain words rather than going silent.
+        var requests = 0;
+        var backend = Backend(new ScriptedOllama(_ =>
+        {
+            requests++;
+            return requests == 1 ? Content("") : Content("She said hello to you, Master.");
+        }));
+        var shown = new List<string>();
+        backend.EventReceived += e => { if (e.Type is "reply_text") shown.Add(e.Text ?? ""); };
+
+        var reply = await backend.AskAsync("quote her exact words for me");
+
+        Assert.Equal("She said hello to you, Master.", reply);
+        Assert.True(requests >= 2);
+        Assert.Contains(shown, t => t.Contains("hello"));
+    }
+
+    [Fact]
+    public async Task A_reply_that_stays_wordless_says_so_instead_of_nothing()
+    {
+        var backend = Backend(new ScriptedOllama(_ => Content("")));
+
+        var reply = await backend.AskAsync("quote her exact words for me");
+
+        Assert.False(string.IsNullOrWhiteSpace(reply));
+        Assert.Contains("words came out empty", reply);
+    }
+
+    [Fact]
+    public async Task A_wordless_greeting_is_not_left_as_silence_either()
+    {
+        var backend = Backend(new ScriptedOllama(_ => Content("")));
+
+        var reply = await backend.AskAsync("hello there");
+
+        Assert.False(string.IsNullOrWhiteSpace(reply));
+    }
+
     private static AliceLocalBackend Backend(HttpMessageHandler handler)
     {
         var http = new HttpClient(handler) { BaseAddress = new Uri("http://ollama.test/") };

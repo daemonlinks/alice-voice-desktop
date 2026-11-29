@@ -195,6 +195,13 @@ public sealed class AliceLocalBackend : IVoiceBackend
                     EventReceived?.Invoke(new BackendEvent("reply_partial", said.ToString()));
                 }, ct, noTools: true);
                 var words = ScrubMeta(ToolCommandParser.StripForSpeech(plain.Content));
+                if (words.Length == 0)
+                {
+                    // A greeting must not come back as silence either: an empty bubble reads as a fault.
+                    Log.Warning("Alice LOCAL's small-talk reply had no words in it; saying so instead of nothing");
+                    OperationTrail.Leave("local.silent", "smalltalk");
+                    words = "I'm here, Master - say that again?";
+                }
                 _history.AddTurn(prompt, words);
                 OperationTrail.Leave("local.smalltalk", words.Length.ToString());
                 EventReceived?.Invoke(new BackendEvent("reply_text", words));
@@ -213,6 +220,9 @@ public sealed class AliceLocalBackend : IVoiceBackend
             }
 
             string? lastToolCall = null;
+            // A reply with no words in it is unreadable, so it is asked for once more and then said out
+            // loud rather than left as an empty bubble (Master, 2026-11-29).
+            var silentRetried = false;
             // A turn that repeats a call, and the last turn of the loop, run with NO tools at all: with the
             // schemas gone the model has nothing to call and must answer in words. Without this an 8B model
             // repeats the same call until the turns run out and then apologises (2026-11-24).
@@ -240,14 +250,27 @@ public sealed class AliceLocalBackend : IVoiceBackend
                 {
                     // Final guard: a cut-off tool call never reaches the bubble or the voice.
                     var spoken = ScrubMeta(ToolCommandParser.StripForSpeech(completion.Content));
-                    if (spoken.Length == 0 && LooksLikeToolJson(completion.Content))
+                    if (spoken.Length == 0)
                     {
-                        // He wrote nothing a person could hear - only a tool call in a shape we could
-                        // not run. Ask again in words: silence is better than raw JSON in the voice.
-                        OperationTrail.Leave("tool.unparsed", completion.Content.Length.ToString());
-                        messages.Add(new ChatMessage("assistant", completion.Content));
+                        // She produced nothing a person could hear - an empty completion, or only a tool
+                        // call in a shape we could not run. An empty bubble and a silent voice is the one
+                        // failure he cannot read, so ask once in plain words, then say so out loud.
+                        OperationTrail.Leave("local.silent", completion.Content.Length.ToString());
+                        Log.Warning("Alice LOCAL produced no spoken words ({Chars} chars of reply); asking again in words",
+                            completion.Content.Length);
+                        if (silentRetried)
+                        {
+                            const string lost = "Sorry Master - my words came out empty just then. Say that again and I will answer you properly.";
+                            _history.AddTurn(prompt, lost);
+                            EventReceived?.Invoke(new BackendEvent("reply_text", lost));
+                            return lost;
+                        }
+                        silentRetried = true;
+                        if (completion.Content.Length > 0)
+                            messages.Add(new ChatMessage("assistant", completion.Content));
                         messages.Add(new ChatMessage("user",
-                            "[That was not a tool call I can run. Answer Master in ordinary speech, in words, with no JSON at all.]"));
+                            "[That reply had no words in it that I could say out loud. Answer Master now in ordinary speech, "
+                            + "in one or two sentences, with no JSON and no tool call.]"));
                         continue;
                     }
                     _history.AddTurn(prompt, spoken);

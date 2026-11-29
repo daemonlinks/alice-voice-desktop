@@ -67,6 +67,8 @@ public partial class MainPage : ContentPage
         _session.Changed += () => MainThread.BeginInvokeOnMainThread(Render);
         _session.MeterChanged += () => MainThread.BeginInvokeOnMainThread(ApplyMeter);
         _surface.Changed += () => MainThread.BeginInvokeOnMainThread(PaintSurface);
+        HookEnterToSend();
+        ChatInput.HandlerChanged += (_, _) => HookEnterToSend();
         try { await _session.InitializeAsync(); }
         catch (Exception ex)
         {
@@ -1000,8 +1002,15 @@ public partial class MainPage : ContentPage
     private async void OnSend(object? sender, EventArgs e)
     {
         var text = ChatInput.Text;
-        if (string.IsNullOrWhiteSpace(text) || !_session.Connected)
+        if (string.IsNullOrWhiteSpace(text)) return;
+        // A typed address names its own backend, so it may reach one that is not chosen yet. Anything else
+        // needs a live backend first, and his words stay in the box while he is told why: the silent
+        // no-op here is what made Enter look broken (Master, 2026-11-29).
+        if (!_session.Connected && !text.Contains('@'))
+        {
+            _session.NoteNotConnected();
             return;
+        }
         ChatInput.Text = "";
         // A typed address sends the turn to HER and moves the conversation there for the next turn,
         // which is how more than two voices share one thread without it ever being vague who spoke.
@@ -1011,6 +1020,31 @@ public partial class MainPage : ContentPage
     private async void OnSaveSoul(object? sender, EventArgs e) => await GuardUi(nameof(OnSaveSoul), () => _session.SaveSoulAsync(SoulText.Text ?? ""));
     private void OnCloseSoul(object? sender, EventArgs e) => _session.SetMode("ptt");
     private void OnDismissError(object? sender, EventArgs e) => _session.DismissError();
+
+    /// <summary>
+    /// Enter sends the typed turn. MAUI's Entry.Completed does not fire for Enter on the Windows head -
+    /// the platform TextBox takes the key before MAUI sees it - so the TextBox itself is hooked
+    /// (Master, 2026-11-29: "Enter in the text box must send"). Completed still covers Android, and a
+    /// second send cannot happen because OnSend finds the box empty the second time.
+    /// </summary>
+    private void HookEnterToSend()
+    {
+#if WINDOWS
+        if (ChatInput?.Handler?.PlatformView is not Microsoft.UI.Xaml.Controls.TextBox box) return;
+        box.KeyDown -= OnChatInputEnter;
+        box.KeyDown += OnChatInputEnter;
+#endif
+    }
+
+#if WINDOWS
+    private void OnChatInputEnter(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
+    {
+        if (e.Key != Windows.System.VirtualKey.Enter) return;
+        e.Handled = true;
+        OnSend(sender, EventArgs.Empty);
+    }
+#endif
+
     private void OnPrevBg(object? sender, EventArgs e) => _session.StepBackground(-1);
     private void OnNextBg(object? sender, EventArgs e) => _session.StepBackground(1);
     private void OnRandBg(object? sender, EventArgs e) => _session.RandomBackground();
