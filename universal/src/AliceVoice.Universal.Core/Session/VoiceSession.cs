@@ -405,10 +405,17 @@ public sealed class VoiceSession : IAsyncDisposable
         // monologues on one screen rather than a conversation (Master, 2026-11-24). One at a time, because
         // his ear follows one voice, and because a local turn and a fleet turn cannot land at the same moment.
         AddLog($"Group turn: {string.Join(", ", ids)} - they answer in that order");
+        // Everyone in the room hears everyone. `thread` is the conversation as it stood BEFORE this
+        // turn, so the voice who answered first last time finally hears the ones who came after her -
+        // the gap Master called out on 2026-11-29. `said` carries the ones who have already answered in
+        // THIS turn, which is what makes the second answer a reply rather than another monologue.
+        var thread = Transcript;
         var said = new List<string>();
-        foreach (var id in ids)
+        for (var i = 0; i < ids.Count; i++)
         {
+            var id = ids[i];
             if (ct.IsCancellationRequested) return;
+            AddLog($"Group turn {i + 1}/{ids.Count}: {NameOf(id)}");
             if (!string.Equals(id, SelectedTargetId, StringComparison.OrdinalIgnoreCase))
             {
                 await SelectTargetAsync(id, ct);
@@ -418,7 +425,7 @@ public sealed class VoiceSession : IAsyncDisposable
             // indistinguishable from a bug (Master asked why she had gone quiet, 2026-11-24).
             if (!await EnsureReachableAsync(id, ct, "this turn")) continue;
             var before = Transcript.Count;
-            await SendTextAsync(GroupPrompt(wording, said), ct);
+            await SendTextAsync(GroupPrompt(wording, said, GroupRoom(thread, NameOf(id))), ct);
             var spoken = LastReplySince(before);
             if (string.IsNullOrWhiteSpace(spoken))
             {
@@ -468,15 +475,82 @@ public sealed class VoiceSession : IAsyncDisposable
     }
 
     /// <summary>
-    /// What the next voice in a group turn is told: his words, then what the others have already said in this
-    /// same turn, said plainly as context so she answers as herself instead of repeating them.
+    /// What the next voice in a group turn is told: his words, what the others in the room have said earlier in
+    /// this conversation, and what the ones before her have just said in this same turn - said plainly as
+    /// context, so she answers as herself, takes the others into account, and never talks past them.
     /// </summary>
-    private static string GroupPrompt(string body, IReadOnlyList<string> said)
+    private static string GroupPrompt(string body, IReadOnlyList<string> said, IReadOnlyList<string> room)
     {
-        if (said.Count == 0) return body;
+        if (said.Count == 0 && room.Count == 0) return body;
+        var context = "";
+        if (room.Count > 0) context += "Earlier in this conversation, " + string.Join(" ", room) + " ";
+        if (said.Count > 0) context += "Just now, in this same turn, " + string.Join(" ", said) + " ";
         return body + "\n\n(Context: Master is speaking to several of you at once, in one conversation. " +
-               string.Join(" ", said) + " Answer as yourself, in your own words.)";
+               context + "Answer as yourself, in your own words, and take what they said into account.)";
     }
+
+    /// <summary>How many lines of the room a group prompt carries. Enough to follow the thread, few enough
+    /// that the prompt stays a conversation rather than a transcript dump.</summary>
+    private const int RoomLines = 5;
+
+    /// <summary>
+    /// What the OTHER voices in this conversation have said, newest last, capped. This is what makes a
+    /// three-way a conversation rather than three monologues: without it only the voices who speak later
+    /// hear the earlier ones, so whoever answered first never learns what was said after her (Master, 2026-11-29).
+    /// Her own words are left out - they are already in her own history - and so is an empty or in-flight
+    /// bubble, which would otherwise be quoted back as "said: \"\"".
+    /// </summary>
+    public static IReadOnlyList<string> GroupRoom(IReadOnlyList<TranscriptEntry> entries, string? speaker, int maxLines = RoomLines)
+    {
+        var others = new List<string>();
+        if (maxLines <= 0) return others;
+        foreach (var entry in entries)
+        {
+            if (entry.Kind is not (TranscriptKind.Alice or TranscriptKind.Plum)) continue;
+            if (entry.PendingShared) continue;
+            var text = Flatten(entry.Text);
+            if (text.Length == 0) continue;
+            if (SameSpeaker(entry.Speaker, speaker)) continue;
+            if (text.Length > 240) text = text[..240] + "…";
+            others.Add($"{entry.Speaker} said: \"{text}\"");
+        }
+        if (others.Count > maxLines) others.RemoveRange(0, others.Count - maxLines);
+        return others;
+    }
+
+    /// <summary>Two labels for one voice: "alice_6 (VPS)" and "alice_6" are the same girl, not two.</summary>
+    private static bool SameSpeaker(string? a, string? b)
+    {
+        var left = SpeakerKey(a);
+        return left.Length > 0 && left == SpeakerKey(b);
+    }
+
+    private static readonly char[] SpeakerSeparators =
+        { ' ', '\t', '_', '-', '(', ')', ',', '.', '\'', '\u2019', '#', ':' };
+
+    /// <summary>
+    /// The label reduced to WHO it is, as a sorted token set: "alice_voice LOCAL" and "Alice LOCAL" are
+    /// one speaker, and "alice_6 (VPS)" is "alice_6". The word "voice" is the family name, not the
+    /// person, so it is dropped - which is what stops Alice LOCAL's own bubble being quoted back to her
+    /// as somebody else's. Equality on the set, never a substring test: "alice_voice (Windows)" must not
+    /// be read as Alice LOCAL.
+    /// </summary>
+    private static string SpeakerKey(string? name)
+    {
+        var parts = new List<string>();
+        foreach (var token in (name ?? "").ToLowerInvariant().Split(SpeakerSeparators, StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (token is "voice") continue;
+            parts.Add(token);
+        }
+        parts.Sort(StringComparer.Ordinal);
+        return string.Join(" ", parts);
+    }
+
+    /// <summary>One line, whitespace collapsed - a quoted bubble must not break the context sentence.</summary>
+    private static string Flatten(string? text)
+        => string.Join(" ", (text ?? "")
+            .Split(new[] { '\r', '\n', '\t', ' ' }, StringSplitOptions.RemoveEmptyEntries)).Trim();
 
     /// <summary>A surface picture that would not load is said out loud in the app log, never swallowed.</summary>
     public void NoteSurfaceImageFailed(string src, string reason)

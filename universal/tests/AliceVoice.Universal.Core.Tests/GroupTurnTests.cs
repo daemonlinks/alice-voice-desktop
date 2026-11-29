@@ -122,4 +122,94 @@ public class GroupTurnTests
         Assert.Empty(ids);
         Assert.Equal("", text);
     }
+    private static TranscriptEntry Bubble(string speaker, string text, bool inFlight = false)
+        => new TranscriptEntry
+        {
+            Kind = TranscriptKind.Alice,
+            Speaker = speaker,
+            Text = text,
+            PendingShared = inFlight
+        };
+
+    [Fact]
+    public void The_room_carries_what_the_other_voice_said()
+    {
+        var room = VoiceSession.GroupRoom(new[] { Bubble("alice_6 (VPS)", "I am alice_6, over the wire.") },
+            "alice_voice LOCAL");
+
+        Assert.Single(room);
+        Assert.Contains("alice_6 (VPS) said:", room[0]);
+        Assert.Contains("over the wire", room[0]);
+    }
+
+    [Fact]
+    public void A_voice_is_never_quoted_her_own_words_back()
+    {
+        var room = VoiceSession.GroupRoom(
+            new[] { Bubble("alice_voice LOCAL", "mine"), Bubble("alice_6 (VPS)", "hers") },
+            "alice_voice LOCAL");
+
+        Assert.Single(room);
+        Assert.Contains("hers", room[0]);
+        Assert.DoesNotContain("mine", room[0]);
+    }
+
+    [Fact]
+    public void Alice_LOCAL_is_one_voice_under_both_labels_the_app_uses()
+    {
+        // the window writes "alice_voice LOCAL"; a shared transcript writes "Alice LOCAL"
+        Assert.Empty(VoiceSession.GroupRoom(new[] { Bubble("Alice LOCAL", "mine") }, "alice_voice LOCAL"));
+        Assert.Empty(VoiceSession.GroupRoom(new[] { Bubble("alice_voice LOCAL", "mine") }, "Alice LOCAL"));
+    }
+
+    [Fact]
+    public void Alice_voice_on_Windows_is_not_read_as_Alice_LOCAL()
+    {
+        var room = VoiceSession.GroupRoom(new[] { Bubble("alice_voice (Windows)", "a different girl") },
+            "alice_voice LOCAL");
+
+        Assert.Single(room);
+    }
+
+    [Fact]
+    public void An_empty_or_in_flight_bubble_is_never_quoted()
+    {
+        var entries = new[]
+        {
+            Bubble("alice_6 (VPS)", "   "),
+            Bubble("alice_1 (WSL)", "still waking up", inFlight: true)
+        };
+
+        Assert.Empty(VoiceSession.GroupRoom(entries, "alice_voice LOCAL"));
+    }
+
+    [Fact]
+    public void The_room_keeps_the_newest_lines_and_stays_short()
+    {
+        var entries = Enumerable.Range(1, 8).Select(i => Bubble("alice_" + i, "line " + i)).ToArray();
+
+        var room = VoiceSession.GroupRoom(entries, "alice_voice LOCAL", maxLines: 3);
+
+        Assert.Equal(3, room.Count);
+        Assert.Contains("line 8", room[2]);
+        Assert.DoesNotContain(room, line => line.Contains("line 5"));
+    }
+
+    [Fact]
+    public void One_enormous_reply_cannot_swamp_the_prompt()
+    {
+        var room = VoiceSession.GroupRoom(new[] { Bubble("alice_6 (VPS)", new string('x', 900)) },
+            "alice_voice LOCAL");
+
+        Assert.Single(room);
+        Assert.True(room[0].Length < 320, room[0].Length.ToString());
+    }
+
+    [Fact]
+    public void His_own_lines_are_not_part_of_the_room()
+    {
+        var his = new TranscriptEntry { Kind = TranscriptKind.User, Speaker = "You", Text = "hello" };
+
+        Assert.Empty(VoiceSession.GroupRoom(new[] { his }, "alice_voice LOCAL"));
+    }
 }

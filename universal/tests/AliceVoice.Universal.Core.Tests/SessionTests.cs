@@ -420,6 +420,34 @@ public class VoiceSessionTests
         Assert.True(ready());
     }
 
+    /// <summary>
+    /// Master's Objective One, named exactly, 2026-11-29: <i>the first girl never hears the second</i>.
+    /// A group turn is a room, not a queue - the voice who answers first is told on the next turn what
+    /// the one after her said, so the conversation is between them and not three parallel monologues.
+    /// </summary>
+    [Fact]
+    public async Task A_group_turn_is_a_room_so_the_first_voice_hears_the_one_who_spoke_after_her()
+    {
+        var fx = await Fixture.Start();
+        fx.Manager.Reply = "I am Alice LOCAL, and I am here.";
+        fx.Chat.Reply = "I am alice_6, over the wire.";
+
+        // He names LOCAL first - so she speaks first, and without the room she would never hear the agent.
+        await fx.Session.SendAddressedAsync("@local @6 hello you two");
+
+        // the one who speaks second is told what the first said in the same turn ...
+        Assert.Contains("alice_voice LOCAL said:", fx.Chat.Sent.Last());
+        Assert.Contains("I am Alice LOCAL", fx.Chat.Sent.Last());
+
+        // ... and on the next turn the one who spoke FIRST is told what the other said, which is the gap.
+        fx.Manager.Reply = "Still here.";
+        await fx.Session.SendAddressedAsync("@local @6 tell me again");
+
+        Assert.NotNull(fx.Manager.LastPrompt);
+        Assert.Contains("alice_6 (VPS) said:", fx.Manager.LastPrompt!);
+        Assert.Contains("over the wire", fx.Manager.LastPrompt!);
+    }
+
     private sealed class Fixture
     {
         public required VoiceSession Session { get; init; }
