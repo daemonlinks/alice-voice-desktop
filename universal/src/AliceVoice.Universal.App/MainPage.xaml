@@ -215,7 +215,7 @@
 
                 <Grid x:Name="MiddleGrid" ColumnDefinitions="*,*" ColumnSpacing="0">
                     <!-- the left half: the conversation -->
-                    <ScrollView x:Name="TranscriptScroll" Grid.Column="0" BackgroundColor="#660A0A0F">
+                    <ScrollView x:Name="TranscriptScroll" Grid.Column="0" BackgroundColor="#660A0A0F" Scrolled="OnTranscriptScrolled">
                         <VerticalStackLayout x:Name="TranscriptPanel" Padding="14,10" Spacing="8" />
                     </ScrollView>
 

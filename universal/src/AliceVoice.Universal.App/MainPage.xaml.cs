@@ -26,6 +26,16 @@ public partial class MainPage : ContentPage
     private string? _logShown;
     private string? _transcriptShown;
     private string? _presenceShown;
+    /// <summary>A paint has just added turns and the view is on its way to the newest one.</summary>
+    private bool _followPending;
+    /// <summary>He scrolled back to read something older, so following holds until he comes back down.</summary>
+    private bool _readerHeld;
+    private double _lastTranscriptY;
+    /// <summary>The newest bubble drawn, and the label that carries its text.</summary>
+    private sealed record Bubble(TranscriptEntry Entry, Label Text);
+    /// <summary>The newest bubble and its text, so a streaming reply updates in place instead of a rebuild.</summary>
+    private Bubble? _lastCard;
+    private int _followSeq;
     private int _transcriptDrawn;
     private readonly List<Button> _backendChips = new();
     private bool _backendChipsBuilt;
@@ -309,19 +319,49 @@ public partial class MainPage : ContentPage
         var signature = TranscriptSignature(entries);
         if (signature == _transcriptShown) return;
         var first = _transcriptShown is null;
-        var follow = first || (_session.FollowConversation && AtTranscriptBottom());
-        if (!first && _transcriptDrawn > 0 && entries.Count > _transcriptDrawn)
+        // Follow means SHOW ME THE NEWEST TURN. The only reason to hold is that HE deliberately scrolled
+        // back to read something older, and that is taken from the scroll itself (OnTranscriptScrolled) -
+        // not guessed from "was I within 48 px of the bottom", which left the view permanently one turn
+        // behind the first time a scroll landed short (Master, 2026-12-06: "I'm still having to manually
+        // scroll the conversation screen down ... even though that is toggled on").
+        var follow = first || (_session.FollowConversation && !_readerHeld);
+        if (follow) _followPending = true;
+
+        var count = entries.Count;
+        var newest = count > 0 ? entries[count - 1] : null;
+        var grew = count > _transcriptDrawn;
+        // A reply that is still arriving grows the SAME bubble, so there is nothing to add: set that one
+        // bubble's text and leave the panel alone. Rebuilding every card on every chunk made the scroll
+        // fight the layout and the view kept losing the end of the conversation.
+        if (!first && !grew && newest is not null && _lastCard is not null
+            && ReferenceEquals(_lastCard.Entry, newest))
         {
-            for (var i = _transcriptDrawn; i < entries.Count; i++)
-                TranscriptPanel.Children.Add(TranscriptCard(entries[i]));
+            _lastCard.Text.Text = newest.Text;
+            _transcriptShown = signature;
+            if (follow) FollowTranscript();
+            return;
+        }
+
+        if (!first && _transcriptDrawn > 0 && grew)
+        {
+            for (var i = _transcriptDrawn; i < count; i++)
+            {
+                TranscriptPanel.Children.Add(TranscriptCard(entries[i], out var body));
+                if (i == count - 1) _lastCard = new Bubble(entries[i], body);
+            }
         }
         else
         {
             TranscriptPanel.Children.Clear();
-            foreach (var entry in entries) TranscriptPanel.Children.Add(TranscriptCard(entry));
+            _lastCard = null;
+            for (var i = 0; i < count; i++)
+            {
+                TranscriptPanel.Children.Add(TranscriptCard(entries[i], out var body));
+                if (i == count - 1) _lastCard = new Bubble(entries[i], body);
+            }
         }
         _transcriptShown = signature;
-        _transcriptDrawn = entries.Count;
+        _transcriptDrawn = count;
         if (follow) FollowTranscript();
     }
 
@@ -335,29 +375,66 @@ public partial class MainPage : ContentPage
         return $"{entries.Count}|{last.Kind}|{last.Speaker}|{last.Turn}|{last.Text?.Length ?? 0}|{remembers}";
     }
 
-    /// <summary>True when the reader is already at (or within a line of) the newest turn.</summary>
+    /// <summary>True when the view is really showing the end of the transcript.</summary>
     private bool AtTranscriptBottom()
     {
-        if (TranscriptScroll.Height <= 0 || TranscriptScroll.ContentSize.Height <= 0) return true;
-        return TranscriptScroll.ScrollY + TranscriptScroll.Height >= TranscriptScroll.ContentSize.Height - 48;
+        var content = Math.Max(TranscriptScroll.ContentSize.Height, TranscriptPanel.Height);
+        if (TranscriptScroll.Height <= 0 || content <= 0) return true;
+        return TranscriptScroll.ScrollY + TranscriptScroll.Height >= content - 2;
+    }
+
+    /// <summary>
+    /// The reader's own scrolling decides whether following holds: going UP holds it, because he is
+    /// reading something older; coming back to the end lets go again. Events raised while a follow is in
+    /// flight are ignored - a repaint can reset ScrollY for a frame, and that is not him scrolling.
+    /// </summary>
+    private void OnTranscriptScrolled(object? sender, ScrolledEventArgs e)
+    {
+        var wentUp = e.ScrollY < _lastTranscriptY - 4;
+        var atEnd = AtTranscriptBottom();
+        _lastTranscriptY = e.ScrollY;
+        if (_followPending) return;
+        if (wentUp) _readerHeld = true;
+        else if (atEnd) _readerHeld = false;
     }
 
     /// <summary>Scroll after the new cards have been laid out, never during the rebuild.</summary>
-    private void FollowTranscript() => Dispatcher.Dispatch(() => _ = ScrollTranscriptEndAsync());
-
-    private async Task ScrollTranscriptEndAsync()
+    private void FollowTranscript()
     {
-        try { await TranscriptScroll.ScrollToAsync(0, double.MaxValue, animated: true); }
+        var seq = ++_followSeq;
+        _followPending = true;
+        Dispatcher.Dispatch(() => _ = ScrollTranscriptEndAsync(seq));
+    }
+
+    /// <summary>
+    /// Scroll to the newest turn - and KEEP TRYING until it is really there. Called straight after the
+    /// cards are added, ScrollToAsync goes to the PREVIOUS end because the new card has not been measured
+    /// yet; the newest turn then sits below the fold and it reads as "the conversation does not follow".
+    /// </summary>
+    private async Task ScrollTranscriptEndAsync(int seq)
+    {
+        try
+        {
+            for (var attempt = 0; attempt < 5; attempt++)
+            {
+                var content = Math.Max(TranscriptScroll.ContentSize.Height, TranscriptPanel.Height);
+                await TranscriptScroll.ScrollToAsync(0, content, animated: false);
+                await Task.Delay(60);   // let the new card be measured before judging the end
+                if (AtTranscriptBottom()) break;
+            }
+        }
         catch (Exception ex) { NotePaintFailure(ex); }
+        finally { if (seq == _followSeq) _followPending = false; }
     }
 
     /// <summary>One turn as it is drawn. Shared by the first fill, the rebuild and the append path.</summary>
-    private View TranscriptCard(TranscriptEntry entry)
+    private View TranscriptCard(TranscriptEntry entry, out Label body)
     {
             var card = new VerticalStackLayout { Spacing = 2, Padding = 8, MaximumWidthRequest = 640 };
             if (entry.Kind == TranscriptKind.System)
             {
-                card.Children.Add(MessageText(entry.Text, 10, "#73737E"));
+                body = MessageText(entry.Text, 10, "#73737E");
+                card.Children.Add(body);
             }
             else
             {
@@ -389,7 +466,8 @@ public partial class MainPage : ContentPage
                     HorizontalOptions = LayoutOptions.Start,
                     StrokeShape = new Microsoft.Maui.Controls.Shapes.RoundRectangle { CornerRadius = 8 }
                 });
-                card.Children.Add(MessageText(entry.Text, 13, plum ? "#EDE1FF" : "#E8E8ED"));
+                body = MessageText(entry.Text, 13, plum ? "#EDE1FF" : "#E8E8ED");
+                card.Children.Add(body);
             }
             if (entry.ShowRemember)
             {
@@ -545,6 +623,11 @@ public partial class MainPage : ContentPage
     {
         if (_syncingToggles) return;
         _session.SetFollowConversation(e.Value);
+        if (!e.Value) return;
+        // Turning Follow ON means "take me to the newest turn now", even if I had scrolled back to read.
+        _readerHeld = false;
+        _followPending = true;
+        FollowTranscript();
     }
 
     private void OnLogToggled(object? sender, ToggledEventArgs e)
