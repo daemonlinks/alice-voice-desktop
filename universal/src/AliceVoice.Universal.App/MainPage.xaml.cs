@@ -25,6 +25,7 @@ public partial class MainPage : ContentPage
     private int _overlayVersion = -1;
     private string? _logShown;
     private string? _transcriptShown;
+    private string? _presenceShown;
     private int _transcriptDrawn;
     private readonly List<Button> _backendChips = new();
     private bool _backendChipsBuilt;
@@ -268,8 +269,9 @@ public partial class MainPage : ContentPage
         for (var i = 0; i < _backendChips.Count && i < _session.Targets.Count; i++)
         {
             var chipTarget = _session.Targets[i];
-            var live = _session.Connected
-                       && string.Equals(chipTarget.Id, _session.SelectedTargetId, StringComparison.Ordinal);
+            // Every LIVE backend is green, not only the one answering: two can be connected at once and
+            // then both names light - the badge row says which one is answering (Master, 2026-12-06).
+            var live = _session.IsLive(chipTarget.Id);
             Paint(_backendChips[i], live);
         }
     }
@@ -854,39 +856,97 @@ public partial class MainPage : ContentPage
 
     private void ApplyLamps()
     {
-        var presence = StatusTones.Presence(_session.Connected, _session.Activity);
-        PresenceDot.Color = Tone(presence);
-        PresenceText.Text = presence switch
-        {
-            StatusTone.Amber => "CONNECTING",
-            StatusTone.Red => "OFFLINE",
-            _ => "CONNECTED"
-        };
-        PresenceText.TextColor = Tone(presence);
-        // Name the backend on the badge. A 9px dot reading "Connected" was too easy to miss
-        // (Master, 2026-11-22: "I can't see the Presence chip is lit ... make it more obvious").
-        PresenceBackend.Text = presence == StatusTone.Green
-            ? $"{_session.AgentLabel} · {_session.BackendLabel}"
-            : $"{_session.AgentLabel} · not connected";
-        PresenceBackend.TextColor = Tone(presence);
-        PresenceBadge.BackgroundColor = presence switch
-        {
-            StatusTone.Green => Color.FromArgb("#12291C"),
-            StatusTone.Amber => Color.FromArgb("#2A2415"),
-            _ => Color.FromArgb("#2A1518")
-        };
-        PresenceBadge.Stroke = new SolidColorBrush(presence switch
-        {
-            StatusTone.Green => Color.FromArgb("#2E9E5B"),
-            StatusTone.Amber => Color.FromArgb("#B8860B"),
-            _ => Color.FromArgb("#C0392B")
-        });
+        // One badge per LIVE backend, in the order they were connected, each naming its own kind, model,
+        // voice and endpoint, and the answering one marked - because two can be live at once and a single
+        // badge could only ever say one of them (Master, 2026-12-06).
+        FillPresence();
 
         var activity = StatusTones.Activity(_session.Activity, _session.Connected);
         ActivityDot.Color = Tone(activity);
 
         var micDetail = _session.MicTag.Replace("🎤 ", "", StringComparison.Ordinal).Trim();
         PaintStage(MicDot, MicLampText, "Mic", StatusTones.Mic(_session.MicLamp, _session.MicTagLamp, _session.Activity), micDetail);
+    }
+
+    /// <summary>
+    /// The presence strip: one badge per backend that is REALLY connected, in the order they connected.
+    /// Two at once is normal (Alice LOCAL and a fleet member) and both are drawn green with their own
+    /// properties; the one whose turn it is carries ANSWERS. Nothing connected is a single red badge, so
+    /// a green chip can never sit over nothing (Master, 2026-12-06).
+    /// </summary>
+    private void FillPresence()
+    {
+        var live = _session.LiveBackends;
+        var signature = string.Join("|", live.Select(b =>
+                            $"{b.Id}>{b.Name}>{b.Kind}>{b.Model}>{b.Voice}>{b.Endpoint}>{b.Answering}"))
+                        + "#" + (_session.Connected ? "on" : "off") + ">" + _session.Activity;
+        if (signature == _presenceShown) return;
+        _presenceShown = signature;
+
+        PresenceRow.Children.Clear();
+        if (live.Count == 0)
+        {
+            var connecting = string.Equals(_session.Activity, "Connecting…", StringComparison.Ordinal);
+            PresenceRow.Children.Add(BackendBadge(false,
+                connecting ? "CONNECTING" : "OFFLINE",
+                connecting ? _session.AgentLabel : "nothing connected · pick a name",
+                answering: false));
+            return;
+        }
+        foreach (var backend in live)
+            PresenceRow.Children.Add(BackendBadge(true,
+                backend.Name,
+                $"{backend.Kind} · {backend.Model} · {backend.Voice} · {backend.Endpoint}",
+                backend.Answering));
+    }
+
+    private static View BackendBadge(bool live, string name, string detail, bool answering)
+    {
+        var green = Color.FromArgb("#2E9E5B");
+        var row = new HorizontalStackLayout { Spacing = 5, VerticalOptions = LayoutOptions.Center };
+        row.Children.Add(new BoxView
+        {
+            WidthRequest = 9,
+            HeightRequest = 9,
+            CornerRadius = 4.5,
+            VerticalOptions = LayoutOptions.Center,
+            Color = live ? green : Color.FromArgb("#C0392B")
+        });
+        row.Children.Add(new Label
+        {
+            Text = name,
+            FontSize = 12,
+            FontAttributes = FontAttributes.Bold,
+            VerticalOptions = LayoutOptions.Center,
+            TextColor = Color.FromArgb(live ? "#E6E6EA" : "#EF9A9A")
+        });
+        if (answering)
+            row.Children.Add(new Label
+            {
+                Text = "ANSWERS",
+                FontSize = 9,
+                FontAttributes = FontAttributes.Bold,
+                VerticalOptions = LayoutOptions.Center,
+                TextColor = Color.FromArgb("#08120B"),
+                BackgroundColor = green,
+                Padding = new Thickness(4, 1)
+            });
+        row.Children.Add(new Label
+        {
+            Text = detail,
+            FontSize = 10.5,
+            VerticalOptions = LayoutOptions.Center,
+            TextColor = Color.FromArgb(live ? "#9AE6B4" : "#73737E")
+        });
+        return new Border
+        {
+            Padding = new Thickness(7, 2),
+            StrokeThickness = 1,
+            VerticalOptions = LayoutOptions.Center,
+            BackgroundColor = Color.FromArgb(live ? "#12291C" : "#2A1518"),
+            Stroke = new SolidColorBrush(live ? green : Color.FromArgb("#C0392B")),
+            Content = row
+        };
     }
 
     private static void PaintStage(BoxView dot, Label label, string name, StatusTone tone, string? detail)

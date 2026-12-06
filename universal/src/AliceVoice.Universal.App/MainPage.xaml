@@ -30,15 +30,11 @@
                             <Label Text="Alice Voice" FontSize="15" FontAttributes="Bold" Margin="0,0,10,0" VerticalOptions="Center" />
                             <Label x:Name="AgentLine" Text="Agent Alice LOCAL · Voice —" Style="{StaticResource Dim}" FontSize="11"
                                    LineBreakMode="TailTruncation" VerticalOptions="Center" Margin="0,0,10,0" />
-                            <Border x:Name="PresenceBadge" Margin="0,0,10,0" Padding="7,2" StrokeThickness="1"
-                                    BackgroundColor="#2A1518" Stroke="#C0392B" VerticalOptions="Center"
-                                    ToolTipProperties.Text="Which backend agent is behind this app, and whether it is connected">
-                                <HorizontalStackLayout Spacing="6">
-                                    <BoxView x:Name="PresenceDot" WidthRequest="10" HeightRequest="10" CornerRadius="5" Color="{StaticResource AppRed}" VerticalOptions="Center" />
-                                    <Label x:Name="PresenceText" Text="OFFLINE" FontSize="12.5" FontAttributes="Bold" VerticalOptions="Center" />
-                                    <Label x:Name="PresenceBackend" Text="" FontSize="12" VerticalOptions="Center" />
-                                </HorizontalStackLayout>
-                            </Border>
+                            <!-- one badge PER LIVE BACKEND, not one badge for "the" backend: two can be live at once (the
+                                 local brain and a fleet member) and both are then green, each with its own model, voice
+                                 and endpoint; the one marked ANSWERS is the one whose words he hears. -->
+                            <HorizontalStackLayout x:Name="PresenceRow" Spacing="5" Margin="0,0,10,0" VerticalOptions="Center"
+                                    ToolTipProperties.Text="Every backend that is live right now, in the order it was connected, with its own model, voice and endpoint. The one marked ANSWERS is the one whose words you hear." />
                             <HorizontalStackLayout Spacing="4" Margin="0,0,10,0" VerticalOptions="Center" ToolTipProperties.Text="What App U is doing in this turn">
                                 <BoxView x:Name="ActivityDot" WidthRequest="8" HeightRequest="8" CornerRadius="4" Color="{StaticResource AppTextDim}" VerticalOptions="Center" />
                                 <Label x:Name="ActivityLine" Text="Ready" FontSize="11.5" FontAttributes="Bold" VerticalOptions="Center" />

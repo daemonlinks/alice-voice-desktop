@@ -519,6 +519,95 @@ public class VoiceSessionTests
         Assert.Contains(fx.Session.Logs, l => l.Contains("nothing was sent"));
     }
 
+    [Fact]
+    public async Task A_connect_made_while_startup_is_still_running_survives_the_end_of_startup()
+    {
+        // 2026-12-06, live in the app: the dock read "Connected to alice_voice LOCAL" at 13:23:48 and
+        // "Not connected - pick a name to connect" at 13:23:59 - the exact second the STT warm-up
+        // returned. Startup ended with StartDisconnected(), which stamped the opening state over a
+        // connection he had really made. Nothing he connects to may be taken away by startup finishing.
+        var fx = await Fixture.Start(connect: false, initialize: false);
+
+        await fx.Session.ConnectAsync();
+        Assert.True(fx.Session.Connected);
+
+        await fx.Session.InitializeAsync();
+
+        Assert.True(fx.Session.Connected);
+        Assert.Equal(StageLamp.Green, fx.Session.ApiLamp);
+        var one = Assert.Single(fx.Session.LiveBackends);
+        Assert.Equal(VoiceSession.AliceLocalId, one.Id);
+        Assert.True(one.Answering);
+        Assert.DoesNotContain(fx.Session.Logs, l => l.Contains("Not connected - pick a name to connect"));
+    }
+
+    [Fact]
+    public async Task Two_live_backends_are_both_shown_and_only_one_answers()
+    {
+        // Master, 2026-12-06: "if two are then both need to be shown (both green) the properties of both
+        // should be clearly identified and shown". The local brain and a fleet member can be connected at
+        // the same time; picking the other one makes it the one who answers, without dropping the first.
+        var fx = await Fixture.Start(connect: false);
+
+        await fx.Session.SelectTargetAsync(VoiceSession.AliceLocalId);
+        await fx.Session.SelectTargetAsync("alice_voice");
+
+        var live = fx.Session.LiveBackends;
+        Assert.Equal(2, live.Count);
+        Assert.True(fx.Session.IsLive(VoiceSession.AliceLocalId));
+        Assert.True(fx.Session.IsLive("alice_voice"));
+
+        var local = live.Single(b => b.Id == VoiceSession.AliceLocalId);
+        var fleet = live.Single(b => b.Id == "alice_voice");
+        Assert.Contains("Ollama", local.Kind);
+        Assert.Contains("Hermes", fleet.Kind);
+        Assert.False(string.IsNullOrWhiteSpace(local.Model));
+        Assert.False(string.IsNullOrWhiteSpace(local.Endpoint));
+        Assert.False(string.IsNullOrWhiteSpace(fleet.Endpoint));
+
+        Assert.False(local.Answering);
+        Assert.True(fleet.Answering);
+        Assert.Equal("alice_voice", fx.Session.SelectedTargetId);
+        Assert.Single(live, b => b.Answering);
+    }
+
+    [Fact]
+    public async Task Choosing_a_backend_that_is_already_live_does_not_dial_it_again()
+    {
+        var fx = await Fixture.Start(connect: false);
+
+        await fx.Session.SelectTargetAsync(VoiceSession.AliceLocalId);
+        var dials = fx.Manager.Switches;
+        await fx.Session.SelectTargetAsync("alice_voice");
+
+        await fx.Session.SelectTargetAsync(VoiceSession.AliceLocalId);
+
+        Assert.Equal(dials, fx.Manager.Switches);
+        Assert.True(fx.Session.Connected);
+        Assert.True(fx.Session.IsAliceLocal);
+        Assert.Equal(2, fx.Session.LiveBackends.Count);
+    }
+
+    [Fact]
+    public async Task Disconnecting_the_answering_backend_falls_back_to_the_one_still_live()
+    {
+        // A green name must never sit beside a lamp that says nothing is connected, and letting go of one
+        // backend should not take the app offline while another is still there.
+        var fx = await Fixture.Start(connect: false);
+
+        await fx.Session.SelectTargetAsync(VoiceSession.AliceLocalId);
+        await fx.Session.SelectTargetAsync("alice_voice");
+
+        fx.Session.Disconnect();
+
+        Assert.True(fx.Session.Connected);
+        Assert.Equal(VoiceSession.AliceLocalId, fx.Session.SelectedTargetId);
+        var one = Assert.Single(fx.Session.LiveBackends);
+        Assert.Equal(VoiceSession.AliceLocalId, one.Id);
+        Assert.True(one.Answering);
+        Assert.Contains(fx.Session.Logs, l => l.Contains("Still connected"));
+    }
+
     private sealed class Fixture
     {
         public required VoiceSession Session { get; init; }
@@ -530,7 +619,7 @@ public class VoiceSessionTests
         public required MutableClock Clock { get; init; }
         public SharedTranscript? Conversation { get; init; }
 
-        public static async Task<Fixture> Start(bool wake = true, PlatformHostKind kind = PlatformHostKind.Windows, bool shared = false, BridgeClientSettings? bridge = null, AliceVoice.Universal.Media.ImageDisplay? images = null, bool connect = true)
+        public static async Task<Fixture> Start(bool wake = true, PlatformHostKind kind = PlatformHostKind.Windows, bool shared = false, BridgeClientSettings? bridge = null, AliceVoice.Universal.Media.ImageDisplay? images = null, bool connect = true, bool initialize = true)
         {
             var clock = new MutableClock { Utc = new DateTime(2026, 11, 4, 12, 0, 0, DateTimeKind.Utc) };
             var manager = new FakeManager();
@@ -549,11 +638,15 @@ public class VoiceSessionTests
                 new VoiceAssignmentStore(host.AssignmentPath), conversation, hub: null, clock: () => clock.Utc, localClock: () => clock.Utc, bridgeClient: bridge, images: images);
             session.SetMood("playful");
             session.SetProfile("quick");
+            var fixture = new Fixture { Session = session, Manager = manager, Chat = chat, Speech = speech, Updater = updater, Wake = wakeCtrl, Clock = clock, Conversation = conversation };
+            // initialize: false builds the session but leaves the STARTUP to the test, so a test can
+            // connect to a name mid-startup - which is the window that used to lose his click.
+            if (!initialize) return fixture;
             await session.InitializeAsync();
             // The app now opens with NOTHING connected (Master, 2026-11-29). A fixture that means to
             // exercise turns says so; the tests that pin the opening state pass connect: false.
             if (connect && bridge is null) await session.ConnectAsync();
-            return new Fixture { Session = session, Manager = manager, Chat = chat, Speech = speech, Updater = updater, Wake = wakeCtrl, Clock = clock, Conversation = conversation };
+            return fixture;
         }
     }
 
@@ -601,6 +694,7 @@ public class VoiceSessionTests
         public AskOptions? LastOptions;
         public string Reply = "Hello back";
         public List<string> Commands { get; } = new();
+        public int Switches;
         public bool Fail;
         public Exception? AskException;
         public TaskCompletionSource<bool>? AskEntered;
@@ -612,6 +706,7 @@ public class VoiceSessionTests
         public IVoiceBackend Get(VoiceBackendKind kind) => Local;
         public Task SwitchToAsync(VoiceBackendKind kind, VoiceBackendSettings? settings = null, CancellationToken ct = default)
         {
+            Switches++;
             Local.IsConnected = true;
             return Task.CompletedTask;
         }

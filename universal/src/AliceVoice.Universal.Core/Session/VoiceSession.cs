@@ -67,6 +67,8 @@ public sealed class VoiceSession : IAsyncDisposable
     private readonly List<TranscriptEntry> _transcript = new();
     private readonly List<string> _logs = new();
     private readonly object _gate = new();
+    /// <summary>Which backends are connected right now, oldest first. See <see cref="LiveBackends"/>.</summary>
+    private readonly List<string> _liveBackends = new();
 
     private IWakeController _wake = new UnavailableWakeController("Wake word is not open yet.");
     private CancellationTokenSource? _turnCts;
@@ -155,6 +157,78 @@ public sealed class VoiceSession : IAsyncDisposable
     public string Profile { get; private set; } = "natural";
     public string ProfileHint { get; private set; }
     public bool Connected { get; private set; }
+
+    /// <summary>
+    /// Every backend that is live right now, in the order it was connected. Two can be live at once -
+    /// the local brain and a fleet member - and then BOTH are on screen, both green, each with its own
+    /// kind, model, voice and endpoint (Master, 2026-12-06: "if two are then both need to be shown
+    /// (both green) the properties of both should be clearly identified and shown").
+    /// <see cref="Connected"/> still answers for the ONE he has selected, and that one says so.
+    /// </summary>
+    public IReadOnlyList<BackendStatus> LiveBackends
+    {
+        get
+        {
+            string[] ids;
+            lock (_gate) ids = _liveBackends.ToArray();
+            var list = new List<BackendStatus>(ids.Length);
+            foreach (var id in ids)
+                if (DescribeLive(id) is { } status) list.Add(status);
+            return list;
+        }
+    }
+
+    /// <summary>True when this backend is connected right now, whether or not it is the one answering.</summary>
+    public bool IsLive(string id)
+    {
+        lock (_gate) return _liveBackends.Contains(id);
+    }
+
+    /// <summary>The one line the top bar prints for a live backend: name, kind, model, voice, endpoint.</summary>
+    private BackendStatus? DescribeLive(string id)
+    {
+        var target = Targets.FirstOrDefault(t => t.Id == id);
+        if (target is null) return null;
+        var answering = string.Equals(id, SelectedTargetId, StringComparison.Ordinal);
+        var local = id == AliceLocalId;
+        var member = local ? null : FleetRoster.Find(id);
+        var model = "—";
+        try { model = local ? _voice.Get(VoiceBackendKind.AliceLocal).Settings.Model : "profile " + (member?.Profile ?? "—"); }
+        catch { /* the backend is not registered in a bare test */ }
+        var engine = "—";
+        var voice = "—";
+        if (_memberVoices.TryGetValue(id, out var saved))
+        {
+            engine = saved.Provider.ToString();
+            voice = PrettyVoice(saved.Voice);
+        }
+        else if (answering)
+        {
+            engine = SelectedProvider?.ToString() ?? "—";
+            voice = VoiceLabel;
+        }
+        var endpoint = local
+            ? "localhost:11434"
+            : (member?.BaseUrl ?? "api_server · this host").Replace("http://", "").Replace("https://", "");
+        return new BackendStatus(
+            id, target.DisplayName,
+            local ? "local · Ollama" : "fleet · Hermes API",
+            model, engine, voice, endpoint, answering);
+    }
+
+    private static string PrettyVoice(string voice) =>
+        string.IsNullOrEmpty(voice) ? "—" : voice.Replace(".wav", "").Replace("_", " ");
+
+    private void MarkLive(string id, bool live)
+    {
+        lock (_gate)
+        {
+            var at = _liveBackends.IndexOf(id);
+            if (live && at < 0) _liveBackends.Add(id);
+            else if (!live && at >= 0) _liveBackends.RemoveAt(at);
+        }
+    }
+
     public bool StyleEnabled => IsAliceLocal;
     public bool ContextSlidersEnabled => false;
     public string ContextSliderReason => SessionCopy.ContextSliderReason;
@@ -622,7 +696,12 @@ public sealed class VoiceSession : IAsyncDisposable
         // Nothing is dialled until he says so (Master, 2026-11-29: "make the default no backend
         // connected (not even local)"). Opening straight onto the local brain loaded an 8B model onto
         // the card and lit a name he had not chosen, so the app looked busy before he had asked for it.
-        StartDisconnected();
+        // He can reach the app while the STT warm-up is still running, and a connect he makes then is
+        // real: stamping the opening state over it took the light straight off the name he had just
+        // picked (2026-12-06, "Not connected - pick a name but nothing was sent": the dock read
+        // "Connected to alice_voice LOCAL" at 13:23:48 and "Not connected - pick a name to connect" at
+        // 13:23:59, the exact second WarmUpSttAsync returned).
+        if (!Connected) StartDisconnected();
         OperationTrail.Leave("session.ready");
         Touch();
     }
@@ -634,6 +713,7 @@ public sealed class VoiceSession : IAsyncDisposable
     private void StartDisconnected()
     {
         SelectedTargetId = AliceLocalId;
+        lock (_gate) _liveBackends.Clear();
         SetConnected(false);
         Error = null;
         StatusText = "Not connected";
@@ -657,6 +737,18 @@ public sealed class VoiceSession : IAsyncDisposable
         SelectedTargetId = id;
         if (Mode == "soul" && !IsAliceLocal) SetMode(_lastNonSoulMode);
         await RestoreVoiceAsync();
+        // A backend that is still live does not have to be dialled again to become the one who answers:
+        // both stay green, and Connected just follows the name he chose (Master, 2026-12-06).
+        if (IsLive(id))
+        {
+            SetConnected(true);
+            Error = null;
+            StatusText = TargetName;
+            SetActivity("Ready", IsAliceLocal ? "Alice LOCAL · local (Ollama)" : TargetName);
+            AddLog($"Now answering: {TargetName}");
+            Touch();
+            return;
+        }
         await ConnectAsync(force: false, ct);
     }
 
@@ -675,19 +767,25 @@ public sealed class VoiceSession : IAsyncDisposable
                 if (force && _voice.CurrentKind == VoiceBackendKind.AliceLocal) await _voice.ReconnectAsync(ct);
                 else await _voice.SwitchToAsync(VoiceBackendKind.AliceLocal, ct: ct);
                 SetConnected(true);
+                MarkLive(SelectedTargetId, true);
                 Error = null;
                 StatusText = "Alice LOCAL";
                 SetActivity("Ready", "Alice LOCAL · local (Ollama)");
                 AddLog($"Connected to {TargetName}");
+                if (LiveBackends.Count > 1)
+                    AddLog($"Live now: {string.Join(" + ", LiveBackends.Select(b => b.Name))}");
             }
             else if (SelectedMember is { } member)
             {
                 var ok = await _chat.IsReachableAsync(member, ct);
                 SetConnected(ok);
+                MarkLive(SelectedTargetId, ok);
                 if (ok)
                 {
                     Error = null;
                     AddLog($"Connected to {member.DisplayName}");
+                    if (LiveBackends.Count > 1)
+                        AddLog($"Live now: {string.Join(" + ", LiveBackends.Select(b => b.Name))}");
                 }
                 StatusText = ok
                     ? $"{member.DisplayName} reachable"
@@ -697,12 +795,17 @@ public sealed class VoiceSession : IAsyncDisposable
         }
         catch (Exception ex)
         {
+            MarkLive(SelectedTargetId, false);
             SetConnected(false);
             StatusText = "Not connected";
             SetActivity("Offline", ex.Message);
             OperationTrail.Leave("session.connect.failed", ex.GetType().Name);
             LogFailure(ex, "Connect failed");
             ShowError($"Connect failed: {ex.Message}");
+            // A backend that was already live stays live, so it answers instead of leaving him with a
+            // green badge under a lamp that says nothing is connected.
+            var failed = TargetName;
+            PromoteLiveFallback($"{failed} failed - back on the live one");
         }
         RefreshStatus();
         Touch();
@@ -717,14 +820,35 @@ public sealed class VoiceSession : IAsyncDisposable
     {
         var was = TargetName;
         CancelTurn();
+        MarkLive(SelectedTargetId, false);
         SetConnected(false);
         Error = null;
         StatusText = "Not connected";
         SetActivity("Offline");
         Append(TranscriptKind.System, "", $"Disconnected from {was}", showRemember: false);
         AddLog($"Disconnected from {was}");
+        // One backend letting go does not have to take the app offline: if another is still live it
+        // becomes the one who answers, so the badges and the lamp can never disagree.
+        PromoteLiveFallback();
         RefreshStatus();
         Touch();
+    }
+
+    /// <summary>
+    /// Another live backend takes over as the one who answers. A green name must never sit beside a lamp
+    /// that says nothing is connected, and he should never have to press Connect again just because the
+    /// one he picked went away (Master, 2026-12-06). Returns false when nothing else is live.
+    /// </summary>
+    private bool PromoteLiveFallback(string? note = null)
+    {
+        var next = LiveBackends.FirstOrDefault(b => !string.Equals(b.Id, SelectedTargetId, StringComparison.Ordinal));
+        if (next is null) return false;
+        SelectedTargetId = next.Id;
+        SetConnected(true);
+        StatusText = TargetName;
+        SetActivity("Ready", note ?? (IsAliceLocal ? "Alice LOCAL · local (Ollama)" : TargetName));
+        AddLog($"Still connected: {TargetName}");
+        return true;
     }
 
     public async Task ResetAsync()
@@ -1874,3 +1998,18 @@ public sealed class VoiceSession : IAsyncDisposable
         }
     }
 }
+
+/// <summary>
+/// One backend that is connected right now, as the top bar prints it. A SessionTarget is a CHOICE; this
+/// is a live connection with its own properties - and two may be live at the same time, so the screen
+/// can never answer "which backend is this?" with one ambiguous word (Master, 2026-12-06).
+/// </summary>
+public sealed record BackendStatus(
+    string Id,        // "local" for Alice LOCAL, else the fleet member's name
+    string Name,      // what the badge calls it
+    string Kind,      // "local · Ollama" or "fleet · Hermes API"
+    string Model,     // the local model in VRAM, or the Hermes profile the member is served as
+    string Provider,  // the voice engine that speaks for this backend
+    string Voice,     // the voice assigned to this backend, so two girls never sound alike
+    string Endpoint,  // where it runs: localhost:11434, or the Hermes api_server
+    bool Answering);  // the one he is talking to right now
