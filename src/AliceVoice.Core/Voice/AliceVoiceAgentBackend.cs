@@ -14,12 +14,14 @@ public sealed class AliceVoiceAgentBackend : IVoiceBackend
 {
     private static readonly FleetMember Member = FleetRoster.Find("alice_voice") ?? new FleetMember("alice_voice", "alice_voice", "Alice Voice");
     private HermesApiFleetChat _chat;
+    private readonly TimeSpan _turnTimeout;
     private readonly SemaphoreSlim _lock = new(1, 1);
 
     public AliceVoiceAgentBackend(AliceVoiceOptions options)
     {
         Settings = VoiceBackendSettings.For(VoiceBackendKind.AliceVoiceAgent, options);
-        _chat = new HermesApiFleetChat(Settings.AgentEndpoint);
+        _turnTimeout = options.ResolvedFleetTurnTimeout;
+        _chat = new HermesApiFleetChat(Settings.AgentEndpoint, turnTimeout: _turnTimeout);
     }
 
     public VoiceBackendKind Kind => VoiceBackendKind.AliceVoiceAgent;
@@ -33,7 +35,7 @@ public sealed class AliceVoiceAgentBackend : IVoiceBackend
         if (settings.AgentEndpoint != Settings.AgentEndpoint)
         {
             _chat.Dispose();
-            _chat = new HermesApiFleetChat(settings.AgentEndpoint);
+            _chat = new HermesApiFleetChat(settings.AgentEndpoint, turnTimeout: _turnTimeout);
         }
         Settings = settings;
         await _chat.EnsureReachableAsync(Member, ct); // throws when unreachable / unauthorised
@@ -62,15 +64,22 @@ public sealed class AliceVoiceAgentBackend : IVoiceBackend
         return Task.CompletedTask;
     }
 
-    /// <summary>Send one turn to the alice_voice agent. Raises reply_text exactly once.</summary>
+    /// <summary>
+    /// Send one turn to the alice_voice agent. Raises reply_text exactly once, with any
+    /// tool-command JSON removed. Allowlisted display commands are raised as
+    /// <c>gui_command</c> events first; nothing is sent back to the agent.
+    /// </summary>
     public async Task<string> AskAsync(string prompt, AskOptions? options = null, CancellationToken ct = default)
     {
         await _lock.WaitAsync(ct);
         try
         {
-            var reply = await _chat.SendAsync(Member, prompt, ct);
-            EventReceived?.Invoke(new BackendEvent("reply_text", reply));
-            return reply;
+            var raw = await _chat.SendAsync(Member, prompt, ct);
+            var filtered = DisplayCommands.Filter(raw);
+            foreach (var command in filtered.Display) EventReceived?.Invoke(DisplayCommands.ToEvent(command));
+            foreach (var name in filtered.Ignored) Log.Information("Ignored tool command from the agent: {Tool}", name);
+            EventReceived?.Invoke(new BackendEvent("reply_text", filtered.Prose));
+            return filtered.Prose;
         }
         finally { _lock.Release(); }
     }
